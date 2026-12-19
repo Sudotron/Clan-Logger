@@ -1,7 +1,7 @@
 from collections import deque
 from bisect import bisect_right
-import asyncio, os, sqlite3, time, logging, re
-from datetime import datetime, timezone, timedelta
+import asyncio, os, sqlite3, time, logging, re, traceback
+from datetime import datetime, timezone, timedelta, date
 from html import escape
 from urllib.parse import quote
 from pathlib import Path
@@ -17,12 +17,15 @@ HELP = """👑 <b>Clan Miner</b>
 
 🔎 <b>Find clans</b> shows unseen matches. /results includes earlier ones.
 🔄 <b>Scan now</b> checks a fresh batch.
+⏸ <b>Pause discovery</b> stops new searches while analysis continues. /resume starts discovery again.
 🎯 <b>My targets</b> lets you track an ID after joining.
 
 🟢 3,000+ days since recorded regular war
 🟡 2,000–2,999 days
 🔴 Regular war date unverified
 Recent CWL within 5 years rejects; missing CWL is not proof of inactivity.
+🔬 Leader audit checks post-cutoff progression. TH1–7 skip equipment.
+No detected marker is NOT proof of 5 years without login. /minerstats shows audit progress.
 
 Tap a clan name to open its profile. Use /menu to come back anytime."""
 
@@ -60,10 +63,25 @@ BUTTONS = {
     for row in panel
     for title, action in row
 }
+PAUSE_BUTTON = ("⏸ Pause discovery", "/pause")
+RESUME_BUTTON = ("▶️ Resume discovery", "/resume")
+BUTTONS.update((PAUSE_BUTTON, RESUME_BUTTON))
 TAGS = ("/target", "/inspect", "/untarget")
 
 
 def keyboard(panel):
+    # Show a single relevant toggle on discovery and browsing panels.
+    if panel == HOME or panel == TOOLS or any(
+        action in ("/scan", "/more", "/findclan", "/results")
+        for row in panel for _, action in row
+    ):
+        paused = discovery_paused()
+        panel = [
+            [item for item in row if not paused or item[1] not in ("/scan", "/more")]
+            for row in panel
+        ]
+        panel = [row for row in panel if row]
+        panel.append([RESUME_BUTTON if paused else PAUSE_BUTTON])
     return {
         "keyboard": [[{"text": title} for title, _ in row] for row in panel],
         "resize_keyboard": True,
@@ -76,11 +94,11 @@ def dashboard():
         "SELECT count(*) FROM targets WHERE status='active'"
     ).fetchone()[0]
     if not configured():
-        return "👑 <b>Welcome to Clan Miner</b>\n\nTap ⚙️ <b>Settings</b> to set up your four search filters once. Then tap 🔎 <b>Find clans</b>."
+        return "👑 <b>Welcome to Clan Miner</b>\n\nTap ⚙️ <b>Settings</b> to set up your four search filters once. Then tap 🔎 <b>Find clans</b>.\n" + discovery_status()
     return (
         f"👑 <b>Clan Miner</b>\n\n🏰 Level {minimum()}+   ·   🏡 TH{state('th')}\n"
         f"🏆 League {label('home',state('home'))}   ·   🛠 {label('builder',state('builder'))}\n"
-        f"🎯 Tracking {active} IDs\n\nChoose an action below. /help explains the colors."
+        f"🎯 Tracking {active} IDs\n{discovery_status()}\n\nChoose an action below. /help explains the colors."
     )
 
 
@@ -120,6 +138,7 @@ def database(path):
     CREATE TABLE IF NOT EXISTS clans(tag TEXT PRIMARY KEY,name TEXT,level INTEGER,
       grade INTEGER,reason TEXT,checked INTEGER DEFAULT 0,shown INTEGER DEFAULT 0);
     CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY,v INTEGER);
+    CREATE TABLE IF NOT EXISTS held_discovery(tag TEXT PRIMARY KEY,priority INTEGER NOT NULL DEFAULT 0);
     CREATE TABLE IF NOT EXISTS targets(player TEXT PRIMARY KEY,name TEXT,clan TEXT,
       title TEXT,start INTEGER,report INTEGER,checked INTEGER,role TEXT,leader TEXT,status TEXT);
     CREATE TABLE IF NOT EXISTS wins(player TEXT,clan TEXT,title TEXT,days INTEGER,
@@ -132,6 +151,8 @@ def database(path):
             db.execute(f"ALTER TABLE clans ADD COLUMN {name} INTEGER{default}")
     if "retry_at" not in cols:
         db.execute("ALTER TABLE clans ADD COLUMN retry_at INTEGER DEFAULT 0")
+    if "retry_count" not in cols:
+        db.execute("ALTER TABLE clans ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0")
     if "priority" not in cols:
         db.execute("ALTER TABLE clans ADD COLUMN priority INTEGER DEFAULT 0")
     db.execute("CREATE INDEX IF NOT EXISTS queue_order ON clans(checked)")
@@ -153,6 +174,14 @@ def database(path):
         db.execute("UPDATE clans SET checked=0 WHERE grade<3 AND home IS NULL")
     if "war_days" not in cols:
         db.execute("ALTER TABLE clans ADD COLUMN war_days INTEGER")
+    # NULL means a saved candidate still needs the new leader audit. Never
+    # reset clan classification, discovery cursor, shown flags or tracked IDs.
+    for name, kind in (("leader_tag", "TEXT"), ("leader_status", "TEXT"),
+                       ("leader_detail", "TEXT")):
+        if name not in cols:
+            db.execute(f"ALTER TABLE clans ADD COLUMN {name} {kind}")
+    db.execute("""CREATE INDEX IF NOT EXISTS leader_audit_pending
+        ON clans(grade,checked) WHERE grade<3 AND leader_status IS NULL""")
     migrate_cwl_rule(db)
     return db
 
@@ -297,6 +326,250 @@ def grade_profile(c):
         return f"Leader TH{th} exceeds TH14"
 
 
+# Dated, manually acquired progression only. A release is a lower bound on
+# activity, never an actual last-login timestamp. Sources in DEPLOYMENT.txt.
+CAPITAL_DATE = date(2022, 5, 2)
+TH15_DATE = date(2022, 10, 10)
+ACHIEVEMENT_DATE = date(2022, 12, 12)
+BUILDER_DATE = date(2023, 5, 15)
+EQUIPMENT_DATE = date(2023, 12, 12)
+BLACKSMITH_UNLOCKS = {
+    **dict.fromkeys(("Earthquake Boots", "Giant Arrow", "Vampstache",
+                    "Rage Gem", "Healer Puppet", "Healing Tome"), EQUIPMENT_DATE),
+    **dict.fromkeys(("Hog Rider Puppet", "Hog Rider Doll", "Haste Vial"),
+                    date(2024, 2, 27)),
+    "Metal Pants": date(2025, 2, 10),
+}
+LEGACY_PAIRS = (
+    ("Barbarian Puppet", "Rage Vial"),
+    ("Archer Puppet", "Invisibility Vial"),
+    ("Eternal Tome", "Life Gem"),
+    ("Seeking Shield", "Royal Gem"),
+)
+LEGACY_EQUIPMENT = frozenset(name for pair in LEGACY_PAIRS for name in pair)
+
+
+def leader_audit(raw, expected_tag, th, now):
+    """Return (status, description); only dated positive evidence rejects."""
+    if not isinstance(raw, dict) or raw.get("tag") != expected_tag or raw.get("townHallLevel") != th:
+        return "review", "Leader profile missing or inconsistent; verify in-game"
+    cutoff = now.date().replace(year=now.year-5, day=28 if (now.month, now.day)==(2,29) else now.day)
+    evidence = []
+    gaps = []
+    warnings = []
+
+    def marker(when, detail):
+        if when > cutoff:
+            evidence.append((when, detail))
+
+    def positive(value):
+        return type(value) is int and value > 0
+
+    def items(field):
+        data = raw.get(field)
+        if not isinstance(data, list):
+            gaps.append(field)
+            return []
+        valid = []
+        for item in data:
+            if isinstance(item, dict) and isinstance(item.get("name"), str):
+                valid.append(item)
+            else:
+                gaps.append(field)
+        return valid
+
+    if positive(raw.get("clanCapitalContributions")):
+        marker(CAPITAL_DATE, "Capital gold contributed")
+    for a in items("achievements"):
+        if type(a.get("value")) is not int and type(a.get("stars")) is not int:
+            gaps.append("achievements")
+        if not positive(a.get("value")) and not positive(a.get("stars")):
+            continue
+        name = a["name"]
+        if name in ("Most Valuable Clanmate", "Aggressive Capitalism"):
+            marker(CAPITAL_DATE, name)
+        elif name in ("Counterspell", "Monolith Masher", "Ungrateful Child"):
+            marker(ACHIEVEMENT_DATE, name)
+
+    if type(raw.get("builderHallLevel")) is int and raw["builderHallLevel"] >= 10:
+        marker(BUILDER_DATE, f"Builder Hall {raw['builderHallLevel']}")
+    hero_levels = {}
+    for h in items("heroes"):
+        level = h.get("level")
+        if type(level) is not int:
+            gaps.append("heroes")
+        if not positive(level):
+            continue
+        hero_levels[h["name"]] = level
+        if h["name"] == "Battle Copter" and level >= 15:
+            marker(BUILDER_DATE, f"Battle Copter Lv{level}")
+        elif h["name"] == "Battle Machine" and level > 30:
+            marker(BUILDER_DATE, f"Battle Machine Lv{level}")
+        # Minion Prince and migrated Hero Hall are NOT proof of activity.
+
+    for troop in items("troops"):
+        if type(troop.get("level")) is not int:
+            gaps.append("troops")
+        if not positive(troop.get("level")):
+            continue
+        if troop["name"] == "Electrofire Wizard":
+            marker(BUILDER_DATE, "Electrofire Wizard")
+        elif troop["name"] == "Electro Titan":
+            marker(TH15_DATE, "Electro Titan")
+        elif troop.get("village") in ("builderBase", "builder") and troop["level"] > 18:
+            marker(BUILDER_DATE, f"Builder troop above Lv18")
+
+    for spell in items("spells"):
+        if type(spell.get("level")) is not int:
+            gaps.append("spells")
+        if spell["name"] == "Recall Spell" and positive(spell.get("level")):
+            marker(TH15_DATE, "Recall Spell")
+        elif spell["name"] == "Overgrowth Spell" and positive(spell.get("level")):
+            marker(date(2024, 2, 27), "Overgrowth Spell")
+
+    if th >= 8:
+        equipment = {}
+        for e in items("heroEquipment"):
+            name, level = e["name"], e.get("level")
+            if type(level) is not int or level < 0:
+                gaps.append("heroEquipment")
+                continue
+            if level == 0:
+                continue  # Explicitly locked, not progression evidence.
+            equipment[name] = level
+            if name in BLACKSMITH_UNLOCKS:
+                marker(BLACKSMITH_UNLOCKS[name], f"{name} Lv{level} (Blacksmith unlock)")
+            # Exact conversion table is unverified. Do not reject legacy
+            # equipment based on an invented hero-to-equipment formula.
+            elif name in LEGACY_EQUIPMENT and level > 15:
+                warnings.append("legacy equipment above reported migration ceiling")
+        for a, b in LEGACY_PAIRS:
+            if a in equipment and b in equipment and equipment[a] != equipment[b]:
+                warnings.append("legacy equipment pair has unequal levels")
+        # The observed TH9 example (King 30 / Queen 27) is a reference
+        # point, not a universal migration table. Larger levels at those
+        # exact hero levels are a review signal, not grounds for rejection.
+        for hero, reference, pair, ceiling in (
+            ("Barbarian King", 30, LEGACY_PAIRS[0], 3),
+            ("Archer Queen", 27, LEGACY_PAIRS[1], 2),
+        ):
+            if th == 9 and hero_levels.get(hero) == reference and any(
+                equipment.get(name, 0) > ceiling for name in pair
+            ):
+                warnings.append(f"{hero} gear above observed TH9 reference")
+        # Unknown/epic equipment may be granted by later reward systems. Do
+        # not treat its mere presence as a verified manually unlocked item.
+        if any(n not in LEGACY_EQUIPMENT and n not in BLACKSMITH_UNLOCKS
+               and n not in ("Dark Orb", "Henchmen Puppet") for n in equipment):
+            warnings.append("other equipment present")
+        equipment_note = "Blacksmith audit" if equipment else "Equipment missing or empty"
+        if not equipment:
+            gaps.append("heroEquipment")
+    else:
+        equipment_note = "TH1–7: equipment skipped"
+        if th <= 3:
+            warnings.append("very low TH; insufficient historical progression indicators")
+
+    if evidence:
+        when, detail = max(evidence, key=lambda item: item[0])
+        return "recent", f"{detail} · available since {when.isoformat()}"
+    if warnings or gaps:
+        details = list(dict.fromkeys(warnings))
+        if gaps:
+            details.append("incomplete " + ", ".join(sorted(set(gaps))))
+        return "review", equipment_note + " · " + "; ".join(details)
+    return "clear", equipment_note + " · no post-cutoff progression detected"
+
+
+async def inspect_leader(member, clan_tag):
+    try:
+        player = await api.get_player(member.tag, load_game_data=False)
+    except coc.NotFound:
+        # A missing player isn't the same as a missing clan, nor proof of age.
+        return "review", "Leader player unavailable; verify in-game"
+    raw = getattr(player, "_raw_data", None)
+    if isinstance(raw, dict):
+        clan = raw.get("clan")
+        if isinstance(clan, dict) and clan.get("tag") not in (None, clan_tag):
+            return "review", "Leader changed clans during inspection; recheck"
+    return leader_audit(raw, member.tag, member.town_hall, datetime.now(timezone.utc))
+
+
+def leader_line(r):
+    status = r["leader_status"]
+    if status is None and r["grade"] is not None and r["grade"] < 3:
+        return "🔬 Leader audit pending"
+    if status in ("clear", "review", "recent"):
+        title = {"clear": "No recent marker", "review": "Leader unverified",
+                 "recent": "Post-cutoff progression"}[status]
+        return "🔬 " + title + " · " + escape(r["leader_detail"] or "")
+    return ""
+
+
+def leader_stats(counts=None):
+    if counts is None:
+        counts = dict(db.execute(
+            "SELECT leader_status,count(*) FROM clans WHERE grade<3 OR leader_status='recent' GROUP BY leader_status"
+        ))
+    pending = counts.get(None, 0)
+    return "\n".join([
+        "🔬 <b>Leader audit</b>",
+        f"🟢 No recent marker · <b>{counts.get('clear',0):,}</b>",
+        f"🟡 Unverified · <b>{counts.get('review',0):,}</b>",
+        f"⏳ Pending · <b>{pending:,}</b>",
+        "<i>Last login remains unknown.</i>",
+    ])
+
+
+def stats_page():
+    # One snapshot across both dimensions. Recent leaders are already
+    # included in rejected clans, never add them to the shortlist.
+    grades, leaders = {}, {}
+    for grade, status, n in db.execute(
+        "SELECT grade,leader_status,count(*) FROM clans GROUP BY grade,leader_status"
+    ):
+        grades[grade] = grades.get(grade, 0) + n
+        if grade in (0, 1, 2) or (grade == 3 and status == "recent"):
+            leaders[status] = leaders.get(status, 0) + n
+    total = sum(grades.values())
+    queued = grades.get(None, 0)
+    shortlisted = sum(grades.get(g, 0) for g in range(3))
+    last = state("scan")
+    stamp = datetime.fromtimestamp(last, IST).strftime("%d %b · %H:%M IST") if last else "None yet"
+    lines = [
+        "📊 <b>Discovery stats</b>",
+        f"<b>{total:,}</b> clans · <b>{shortlisted:,}</b> shortlisted",
+        "<i>Before your joining filters</i>",
+        "",
+        "🏰 <b>Shortlist by last war</b>",
+        f"🟢 3,000+ days · <b>{grades.get(0,0):,}</b>",
+        f"🟡 2,000–2,999 days · <b>{grades.get(1,0):,}</b>",
+        f"🔴 Manual review · <b>{grades.get(2,0):,}</b>",
+        "", leader_stats(leaders) if shortlisted else "🔬 <b>Leader audit</b> · No candidates",
+        "",
+        f"⛔ <b>Rejected · {grades.get(3,0):,}</b>",
+        f"↳ Recent progression {leaders.get('recent',0):,}",
+        "",
+        "⏸ <b>Discovery paused</b>" if discovery_paused() else "▶️ <b>Discovery active</b>",
+    ]
+    if queued:
+        pct = min(99.9, 100 * (total - queued) / total)
+        lines.append(f"{pct:.1f}% classified · {queued:,} queued")
+        lines.append(queue_estimate(queued).replace(" for current queue", ""))
+    else:
+        lines.append("100% classified · Queue empty" if total else "Queue empty")
+    deferred = db.execute("SELECT count(*) FROM clans WHERE retry_at>?", (int(time.time()),)).fetchone()[0]
+    if deferred:
+        lines.append(f"Deferred checks · {deferred:,}")
+    if discovery_paused():
+        held = db.execute("SELECT count(*) FROM held_discovery").fetchone()[0]
+        lines.append(f"Held for resume · {held:,}")
+        if queued or leaders.get(None):
+            lines.append("Analysis remains enabled")
+    lines.append(f"Last scan · {stamp}")
+    return "\n".join(lines)
+
+
 def summary(r):
     limits = " · ".join(
         f"{title} {label(k,r[k])}"
@@ -306,7 +579,8 @@ def summary(r):
         limits += f" · Legacy Home value {r['home_trophies']} trophies"
     if r["bb_required"] and r["bb_required"] not in FLOORS:
         limits += f" · BB min {r['bb_required']} trophies"
-    return f"{COLORS[r['grade']]} {link(r['tag'],r['name'])} · <b>Lv{r['level']}</b>  <code>{r['tag']}</code>\n{r['reason']}\n🔑 {limits}"
+    audit = leader_line(r)
+    return f"{COLORS[r['grade']]} {link(r['tag'],r['name'])} · <b>Lv{r['level']}</b>  <code>{r['tag']}</code>\n{r['reason']}\n" + (audit + "\n" if audit else "") + f"🔑 {limits}"
 
 
 def queue(tags):
@@ -339,12 +613,53 @@ def key_issue(tag, stage, exc):
     event("⚠️ " + message)
 
 
+class MinerWarLogEntry(coc.ClanWarLogEntry):
+    """Ignore only unsupported battle modifiers; they do not affect war age/type."""
+
+    def _from_data(self, data):
+        modifier = data.get("battleModifier")
+        if modifier is not None and modifier not in ("none", "hardMode"):
+            data = {**data, "battleModifier": None}
+        super()._from_data(data)
+
+
+def analysis_error(tag, exc, status):
+    # Never forward raw exception strings or full tracebacks to Telegram.
+    frames = traceback.extract_tb(exc.__traceback__)
+    location = " > ".join(
+        f"{Path(frame.filename).name}:{frame.lineno}:{frame.name}"
+        for frame in frames[-4:]
+    ) or "unknown location"
+    detail = type(exc).__name__
+    if isinstance(exc, (ValueError, KeyError, TypeError)):
+        message = str(exc)
+        for key in ("BOT_TOKEN", "COC_EMAIL", "COC_PASSWORD"):
+            secret = os.getenv(key)
+            if secret:
+                message = message.replace(secret, "[hidden]")
+        detail += ": " + " ".join(message.split())[:240]
+    logging.warning("Analysis %s · %s · %s · %s", status, tag, detail, location)
+    event(f"⚠️ Analysis {status} · {tag} · {type(exc).__name__} · {location}")
+
+
 def defer_profile(tag, exc):
-    key_issue(tag, "profile", exc)
+    # 3 attempts in the short retry cycle, then one recheck per day.
+    row = db.execute("SELECT retry_count FROM clans WHERE tag=?", (tag,)).fetchone()
+    attempts = min(3, (row[0] if row else 0) + 1)
+    delay = {1: 300, 2: 900, 3: DAY}[attempts]
     db.execute(
-        "UPDATE clans SET grade=NULL,checked=?,war_days=NULL,reason='Retry missing field' WHERE tag=?",
-        (int(time.time()), tag),
+        "UPDATE clans SET retry_count=?,retry_at=? WHERE tag=?",
+        (attempts, int(time.time()) + delay, tag),
     )
+    if isinstance(exc, KeyError):
+        key_issue(tag, "profile", exc)
+    analysis_error(tag, exc, "deferred 24h" if attempts == 3 else f"retry {attempts}/3 in {delay//60}m")
+
+
+def war_end_time(entry):
+    # coc.py 4.0.0 accepts only .000Z. Accept valid fractional UTC seconds too.
+    raw = entry.end_time.raw_time
+    return datetime.strptime(raw, "%Y%m%dT%H%M%S.%fZ").replace(tzinfo=timezone.utc)
 
 
 async def inspect_clan(tag):
@@ -352,19 +667,25 @@ async def inspect_clan(tag):
     reason = grade_profile(c)
     grade = 3
     war_days = None
+    leader_tag = None
+    leader_status = "skipped"
+    leader_detail = None
     if not reason:
         grade, reason = 2, "Private war log · Manual verification required"
         if c.public_war_log:
             try:
-                logs = list(await api.get_war_log(tag))
-                queue(
+                logs = list(await api.get_war_log(tag, cls=MinerWarLogEntry))
+                discover_tags(
                     w.opponent.tag for w in logs if w.opponent and not w.is_league_entry
                 )
+
+                if any(not w.end_time for w in logs):
+                    raise ValueError("War log entry has no endTime")
 
                 def latest(league):
                     return max(
                         (
-                            w.end_time.time.replace(tzinfo=timezone.utc)
+                            war_end_time(w)
                             for w in logs
                             if w.end_time and w.is_league_entry == league
                         ),
@@ -381,27 +702,43 @@ async def inspect_clan(tag):
             except coc.PrivateWarLog:
                 pass
         reason = f"TH{c.members[0].town_hall} · " + reason
-    db.execute(
-        """INSERT INTO clans(tag,name,level,grade,reason,checked,war_days) VALUES(?,?,?,?,?,?,?)
-        ON CONFLICT(tag) DO UPDATE SET name=excluded.name,level=excluded.level,
-        shown=clans.shown,
-        grade=excluded.grade,reason=excluded.reason,checked=excluded.checked,war_days=excluded.war_days""",
-        (tag, c.name, c.level, grade, reason, int(time.time()), war_days),
-    )
+        if grade < 3:
+            member = c.members[0]
+            leader_tag = member.tag
+            leader_status, leader_detail = await inspect_leader(member, c.tag)
+            if leader_status == "recent":
+                grade = 3
+                reason += " · Leader progressed within 5-year window"
     raw = getattr(c, "_raw_data", None) or {}
     home, builder = entry_ranks(raw)
+    if not isinstance(c.name, str) or type(c.level) is not int:
+        raise ValueError("Invalid clan name or level")
+    for field, value in (
+        ("requiredTownhallLevel", c.required_townhall),
+        ("requiredBuilderBaseTrophies", raw.get("requiredBuilderBaseTrophies")),
+        ("requiredTrophies", raw.get("requiredTrophies")),
+    ):
+        if value is not None and (type(value) is not int or value < 0):
+            raise ValueError(f"Invalid clan field: {field}")
+    # Write the profile and classification together; never mark a partial result complete.
     db.execute(
-        "UPDATE clans SET home=?,builder=?,th=?,bb_required=?,home_trophies=?,fetched=1 WHERE tag=?",
-        (
-            home,
-            builder if type(builder) == int else None,
-            c.required_townhall,
-            raw.get("requiredBuilderBaseTrophies"),
-            raw.get("requiredTrophies"),
-            tag,
-        ),
+        """INSERT INTO clans(tag,name,level,grade,reason,checked,war_days,
+        home,builder,th,bb_required,home_trophies,fetched,retry_at,retry_count,priority,
+        leader_tag,leader_status,leader_detail)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,1,0,0,0,?,?,?)
+        ON CONFLICT(tag) DO UPDATE SET name=excluded.name,level=excluded.level,
+        grade=excluded.grade,reason=excluded.reason,checked=excluded.checked,war_days=excluded.war_days,
+        home=excluded.home,builder=excluded.builder,th=excluded.th,
+        bb_required=excluded.bb_required,home_trophies=excluded.home_trophies,
+        fetched=1,retry_at=0,retry_count=0,priority=0,
+        leader_tag=excluded.leader_tag,leader_status=excluded.leader_status,
+        leader_detail=excluded.leader_detail""",
+        (tag, c.name, c.level, grade, reason, int(time.time()), war_days,
+         home, builder, c.required_townhall, raw.get("requiredBuilderBaseTrophies"),
+         raw.get("requiredTrophies"), leader_tag, leader_status, leader_detail),
     )
-    event(f"{COLORS[grade]} {tag} · Lv{c.level} · {reason}")
+    detail = f" · Leader: {leader_status} · {leader_detail}" if leader_detail else ""
+    event(f"{COLORS[grade]} {tag} · Lv{c.level} · {reason}{detail}")
     return summary(db.execute("SELECT * FROM clans WHERE tag=?", (tag,)).fetchone())
 
 
@@ -411,6 +748,70 @@ def state(key):
 
 def save(key, value):
     db.execute("INSERT OR REPLACE INTO state VALUES(?,?)", (key, value))
+
+
+def discovery_paused():
+    return bool(state("discovery_paused"))
+
+
+def discovery_status():
+    if discovery_paused():
+        held = db.execute("SELECT count(*) FROM held_discovery").fetchone()[0]
+        return f"⏸ Discovery paused · analysis active · {held:,} held for resume"
+    return "▶️ Discovery active · analysis active"
+
+
+def discover_tags(tags, priority=0):
+    """Keep passively encountered tags separate from the active queue while paused."""
+    tags = [(tag, priority) for tag in tags if tag]
+    if discovery_paused():
+        db.executemany(
+            """INSERT INTO held_discovery(tag,priority)
+            SELECT ?,? WHERE NOT EXISTS (SELECT 1 FROM clans WHERE tag=?)
+            ON CONFLICT(tag) DO UPDATE SET priority=max(priority,excluded.priority)""",
+            [(tag, priority, tag) for tag, priority in tags],
+        )
+        return 0
+    before = db.total_changes
+    queue(tag for tag, _ in tags)
+    added = db.total_changes - before
+    if priority:
+        db.executemany(
+            "UPDATE clans SET priority=1 WHERE tag=? AND grade IS NULL", [(tag,) for tag, _ in tags]
+        )
+    return added
+
+
+def pause_discovery():
+    if not discovery_paused():
+        save("discovery_paused", 1)
+        event("⏸ Discovery paused by owner · analysis and leadership tracking continue")
+    return ("⏸ <b>Discovery paused</b>\nNew searches stopped; an in-flight search may finish. "
+            "Existing queued clans will still be analysed. War opponents found during analysis are held for resume.\n"
+            "Use /resume to start discovery again.\n" + progress())
+
+
+def resume_discovery():
+    if not discovery_paused():
+        return "▶️ Discovery already active.\n" + progress()
+    # Release held tags and update the pause flag together, including across restarts.
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        before = db.total_changes
+        db.execute("INSERT OR IGNORE INTO clans(tag) SELECT tag FROM held_discovery")
+        added = db.total_changes - before
+        db.execute("""UPDATE clans SET priority=1 WHERE grade IS NULL AND tag IN
+                      (SELECT tag FROM held_discovery WHERE priority=1)""")
+        db.execute("DELETE FROM held_discovery")
+        save("discovery_paused", 0)
+        save("discovery_resume_due", 1)
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    event(f"▶️ Discovery resumed by owner · {added} held tags queued")
+    return (f"▶️ <b>Discovery resumed</b>\n{added:,} held tags added to analysis. "
+            "New searches resume on the next background cycle (usually within 5 minutes), or tap Scan now.\n" + progress())
 
 
 def minimum():
@@ -553,6 +954,32 @@ def report_bad_request(stage, params, exc):
     )
 
 
+# Curated clan-name searches: English themes, country names and founding years.
+# Interleave categories to diversify consecutive searches; retain the original first 12.
+SEARCH_KEYWORDS = tuple("""
+    warriors kings empire india royal legends dragons indonesia brasil knights
+    clash dark war king dragon elite shadow friends fire nepal
+    2012 battle queen phoenix champions shadows friendship flame pakistan 2013
+    fighters queens demons champion skull family flames vietnam 2014 army
+    crown demon masters skulls brotherhood ice philippines 2015 soldiers kingdom
+    titans master death alliance frost thailand 2016 combat dynasty titan
+    united ghosts allies snow malaysia attack throne legendary unity ghost
+    clan winter singapore defense emperor angels victory darkness clans summer
+    bangladesh guard empress angel victorious night clashers autumn australia guards
+    prince wolves supreme nightmare clashing spring canada legion princes wolf
+    power phantom gamers wind england regiment princess lions powerful spectre
+    gaming earth scotland battalion knight lion mighty eclipse avengers water
+    ireland squadron royalty tigers strong storm spartans island germany squad
+    noble tiger immortal thunder hunters islands france command nobles eagles
+    immortals lightning hunter desert italy generals sovereign eagle invincible chaos
+    team forest spain captains monarch sharks conquerors doom teamwork mountain
+    portugal troops lords shark conqueror inferno crew mountains mexico assault
+    lord bears conquer abyss pack ocean fortress duke bear unstoppable
+    reapers heroes oceans bastion baron ravens glory reaper hero wild
+    militia realm raven undefeated venom iron palace griffin fury
+    steel
+""".split())
+
 async def search_batch(query):
     base = dict(min_clan_level=minimum(), limit=100, **query)
     for options in (dict(base, max_members=1), dict(base, max_members=2), base):
@@ -564,9 +991,7 @@ async def search_batch(query):
     params = dict(
         name=query.get(
             "name",
-            ["warriors", "empire", "knights", "dragons", "royal", "kings"][
-                state("cursor") % 6
-            ],
+            SEARCH_KEYWORDS[(state("cursor") // 3) % len(SEARCH_KEYWORDS)],
         ),
         maxMembers=1,
         limit=100,
@@ -580,12 +1005,16 @@ async def search_batch(query):
 
 
 async def scan(rounds=1, foreground=True):
+    if discovery_paused():
+        return "⏸ Discovery paused. Use /resume to search again.\n" + progress()
     if lock.locked():
         return "Scan already running."
     async with lock:
+        if discovery_paused():
+            return "⏸ Discovery paused. Use /resume to search again.\n" + progress()
+        save("discovery_resume_due", 0)
         event(f"🔎 Scan started · Lv{minimum()}+ · open 1/50 · up to {rounds} searches")
         i = state("cursor")
-        words = "warriors kings empire india royal legends dragons indonesia brasil knights clash dark".split()
         if not locations:
             try:
                 locations.extend(
@@ -597,9 +1026,11 @@ async def scan(rounds=1, foreground=True):
         tags = set()
         returned = failures = 0
         for _ in range(rounds):
+            if discovery_paused():
+                break
             filters = [
                 {},
-                dict(name=words[(i // 3) % len(words)]),
+                dict(name=SEARCH_KEYWORDS[(i // 3) % len(SEARCH_KEYWORDS)]),
                 dict(
                     war_frequency=[
                         "always",
@@ -644,20 +1075,22 @@ async def scan(rounds=1, foreground=True):
                 if len(tags) - known >= 25:
                     break
         save("cursor", i)
-        before = db.total_changes
-        queue(sorted(tags))
-        added = db.total_changes - before
-        db.executemany(
-            "UPDATE clans SET priority=1 WHERE tag=? AND grade IS NULL",
-            [(t,) for t in tags],
-        )
+        paused = discovery_paused()
+        known = sum(
+            db.execute("SELECT 1 FROM clans WHERE tag=?", (tag,)).fetchone() is not None
+            for tag in tags
+        ) if paused else 0
+        added = discover_tags(sorted(tags), priority=1)
+        held = len(tags) - known if paused else 0
+        held_note = f" · {held} held for resume" if paused else ""
         event(
-            f"📊 Scan finished · {returned} rows · {len(tags)} solo · {added} new · {failures} failed queries"
+            f"📊 Scan finished · {returned} rows · {len(tags)} solo · {added} new · {failures} failed queries{held_note}"
         )
-        if not failures or len(tried) > 1:
+        if tried and (not failures or len(tried) > 1):
             save("scan", int(time.time()))
         warning = " · API rejected query (400)" if failures else ""
-        report = f"🔎 <b>Scan complete</b>{warning}\n{len(tried)} searches · {added} new tags · {len(tags)-added} known"
+        title = "⏸ <b>Scan paused</b>" if paused else "🔎 <b>Scan complete</b>"
+        report = f"{title}{warning}\n{len(tried)} searches · {added} new tags · {len(tags)-added-held} known{held_note}"
         if foreground:
             count, skipped = await process_batch(8 if rounds > 1 else 25)
             report += f"\n✅ {count} profiles checked · {skipped} deferred"
@@ -668,9 +1101,7 @@ recent = deque(maxlen=300)
 processor_lock = asyncio.Lock()
 
 
-def progress():
-    total, done = db.execute("SELECT count(*),count(grade) FROM clans").fetchone()
-    remaining = total - done
+def queue_estimate(remaining):
     now = time.monotonic()
     while recent and recent[0] < now - 600:
         recent.popleft()
@@ -683,8 +1114,21 @@ def progress():
         estimate = (
             f"~{rate*60:.1f}/min · ~{minutes//60}h {minutes%60}m for current queue"
         )
+    return estimate
+
+
+def progress():
+    total, done = db.execute("SELECT count(*),count(grade) FROM clans").fetchone()
+    remaining = total - done
+    estimate = queue_estimate(remaining)
     percent = done * 100 / total if total else 0
-    return f"📊 {done:,}/{total:,} classified ({percent:.1f}%) · {remaining:,} queued\n⏱ {estimate}"
+    deferred = db.execute(
+        "SELECT count(*) FROM clans WHERE retry_at>?", (int(time.time()),)
+    ).fetchone()[0]
+    retry_info = f" · {deferred:,} deferred" if deferred else ""
+    pending = db.execute("SELECT count(*) FROM clans WHERE grade<3 AND leader_status IS NULL").fetchone()[0]
+    audit = f"\n🔬 {pending:,} saved candidates awaiting leader audit" if pending else ""
+    return f"📊 {done:,}/{total:,} classified ({percent:.1f}%) · {remaining:,} queued{retry_info}\n⏱ {estimate}\n{discovery_status()}{audit}"
 
 
 async def process_batch(limit=25):
@@ -703,32 +1147,48 @@ async def process_batch(limit=25):
             f"SELECT tag,grade FROM clans WHERE {due} ORDER BY checked,rowid LIMIT ?",
             (*args, limit),
         ).fetchall()
-        keys = {r[0] for r in direct}
-        batch = (direct + [r for r in other if r[0] not in keys])[:limit]
+        # Backfill only saved candidates, including private/unknown war logs.
+        # Keep discovery pause intact and never requeue old rejections for this
+        # upgrade; ordinary 30-day refresh continues unchanged.
+        audit = db.execute(
+            """SELECT tag,grade FROM clans WHERE grade<3 AND leader_status IS NULL
+            AND retry_at<=? ORDER BY grade,checked,rowid LIMIT ?""", (now, limit)
+        ).fetchall()
+        batch = []
+        keys = set()
+        for r in audit + direct + other:
+            if r[0] not in keys:
+                keys.add(r[0])
+                batch.append(r)
+            if len(batch) == limit:
+                break
         count = skipped = 0
         for row in batch:
             tag = row[0]
             try:
                 await inspect_clan(tag)
-            except KeyError as exc:
-                defer_profile(tag, exc)
-                skipped += 1
-                continue
             except coc.NotFound:
                 db.execute(
-                    "UPDATE clans SET grade=3,checked=?,war_days=NULL,reason='No longer found' WHERE tag=?",
+                    "UPDATE clans SET grade=3,checked=?,war_days=NULL,reason='No longer found',leader_status='skipped',leader_detail=NULL,leader_tag=NULL WHERE tag=?",
                     (int(time.time()), tag),
                 )
                 event(f"⛔ {tag} no longer found")
-            except Exception as exc:
-                db.execute(
-                    "UPDATE clans SET retry_at=? WHERE tag=?",
-                    (int(time.time()) + 300, tag),
-                )
-                event("⚠️ Analysis retry · " + type(exc).__name__)
-                logging.warning("Queue retry: %s", type(exc).__name__)
+            except (sqlite3.Error, aiohttp.ClientError, OSError, coc.HTTPException) as exc:
+                # Invalid arguments affect a single tag; outages/auth/rate limits
+                # and database failures should pause the worker instead of burning the queue.
+                if isinstance(exc, coc.InvalidArgument):
+                    defer_profile(tag, exc)
+                    skipped += 1
+                    continue
+                analysis_error(tag, exc, "worker backoff")
                 raise
-            db.execute("UPDATE clans SET priority=0,retry_at=0 WHERE tag=?", (tag,))
+            except Exception as exc:
+                defer_profile(tag, exc)
+                skipped += 1
+                if not lock.locked():
+                    await asyncio.sleep(0.2)
+                continue
+            db.execute("UPDATE clans SET priority=0,retry_at=0,retry_count=0 WHERE tag=?", (tag,))
             if row[1] is None:
                 recent.append(time.monotonic())
             count += 1
@@ -903,7 +1363,7 @@ def matching(unseen=False, grade=-1):
         """SELECT * FROM clans WHERE grade<3 AND level>=? AND (?=-1 OR grade=?)
       AND (?=0 OR (fetched=1 AND (home IS NULL OR home<=?) AND (builder IS NULL OR builder<=?) AND (th IS NULL OR th<=?)))
       AND tag NOT IN (SELECT clan FROM targets) AND (?=0 OR shown=0)
-      ORDER BY grade, (war_days IS NULL), (checked-war_days*86400), (home IS NULL OR builder IS NULL OR th IS NULL), level DESC,tag""",
+      ORDER BY grade, CASE leader_status WHEN 'clear' THEN 0 WHEN 'review' THEN 1 ELSE 2 END, (war_days IS NULL), (checked-war_days*86400), (home IS NULL OR builder IS NULL OR th IS NULL), level DESC,tag""",
         (minimum(), grade, grade, th, state("home"), state("builder"), th, unseen),
     ).fetchall()
 
@@ -938,7 +1398,10 @@ def find(args, unseen=False, resume=False):
             )
         return "No saved matches for this ID.\n" + why() + "\n" + progress()
     chunk = rows[8 * (page - 1) : 8 * page]
-    footer = "/next for more" if page < pages else "End of list · /more searches again"
+    footer = "/next for more" if page < pages else (
+        "End of list · /resume enables new searches" if discovery_paused()
+        else "End of list · /more searches again"
+    )
     return Results(
         header + "\n\n" + "\n\n".join(map(summary, chunk)) + "\n\n" + footer, chunk
     )
@@ -946,7 +1409,9 @@ def find(args, unseen=False, resume=False):
 
 async def run_search(force=False):
     report = ""
-    if force or (
+    if discovery_paused():
+        report = "⏸ Discovery paused · saved matches only. /resume enables new searches.\n\n"
+    elif force or (
         not matching()
         and not db.execute("SELECT 1 FROM clans WHERE grade IS NULL LIMIT 1").fetchone()
     ):
@@ -1151,6 +1616,10 @@ async def command(text):
         save("tag_prompt", 0)
     if cmd in ("/start", "/menu"):
         return dashboard()
+    if cmd == "/pause":
+        return pause_discovery()
+    if cmd == "/resume":
+        return resume_discovery()
     if cmd in TAGS and not args:
         save("tag_prompt", TAGS.index(cmd) + 1)
         return {
@@ -1168,10 +1637,11 @@ async def command(text):
             return await target(tag)
         if cmd == "/inspect":
             try:
-                return await inspect_clan(tag)
-            except KeyError as exc:
-                key_issue(tag, "inspection", exc)
-                return "Incomplete profile. See the log for the missing field."
+                async with processor_lock:
+                    return await inspect_clan(tag)
+            except (KeyError, ValueError, TypeError) as exc:
+                analysis_error(tag, exc, "manual inspection failed")
+                return "Incomplete or invalid profile. See the analysis log for details."
         removed = db.execute("DELETE FROM targets WHERE player=?", (tag,)).rowcount
         return "Stopped tracking." if removed else "Unknown player."
     if cmd == "/stoplogs":
@@ -1186,6 +1656,8 @@ async def command(text):
     if cmd == "/setlog":
         return "Send /setlog in the group where logs should appear."
     if cmd == "/scan":
+        if discovery_paused():
+            return "⏸ Discovery paused. Use /resume to search again.\n" + progress()
         if not lock.locked():
             await send(
                 "🔎 Checking clans… I’ll send the totals when the scan finishes."
@@ -1252,29 +1724,7 @@ async def command(text):
             await send(title + "\n\n" + "\n\n".join(lines[i : i + 10]), panel=TRACK)
         return None
     if cmd == "/minerstats":
-        counts = dict(db.execute("SELECT grade,count(*) FROM clans GROUP BY grade"))
-        last = state("scan")
-        stamp = (
-            datetime.fromtimestamp(last, IST).strftime("%d %b · %H:%M IST")
-            if last
-            else "Waiting for first scan"
-        )
-        return (
-            f"📊 <b>Discovery stats</b>\n{sum(counts.values()):,} unique clans · before ID filters\n\n"
-            + "\n".join(
-                f"{name}  <b>{counts.get(g,0):,}</b>"
-                for g, name in [
-                    (0, "🟢 3,000+ days"),
-                    (1, "🟡 2,000–2,999 days"),
-                    (2, "🔴 Manual review"),
-                    (3, "⛔ Rejected"),
-                    (None, "⏳ Queued"),
-                ]
-            )
-            + "\n\n"
-            + progress()
-            + f"\n🕒 Last scan · {stamp}"
-        )
+        return stats_page()
     return HELP
 
 
@@ -1282,7 +1732,9 @@ async def worker():
     while True:
         try:
             await check()
-            if state("scan") + 1800 <= time.time():
+            if not discovery_paused() and (
+                state("discovery_resume_due") or state("scan") + 1800 <= time.time()
+            ):
                 await scan(6, foreground=False)
         except Exception as e:
             event("⚠️ Worker retry · " + type(e).__name__)
